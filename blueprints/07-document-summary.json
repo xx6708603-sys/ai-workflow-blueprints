@@ -1,0 +1,196 @@
+{
+  "name": "Document Intake to Summary",
+  "description": "Summarize long documents dropped into a Drive folder and file a structured brief in Notion for the team.",
+  "trigger": {
+    "tool": "n8n",
+    "event": "Google Drive Trigger (new file in Inbox/Documents)",
+    "filters": [
+      "Mime type is PDF, DOCX, or TXT",
+      "File size under 20 MB"
+    ]
+  },
+  "nodes": [
+    {
+      "step": 1,
+      "tool": "n8n",
+      "module": "Google Drive Trigger",
+      "does": "Detect a new document in the intake folder.",
+      "settings": "Poll every 10 minutes",
+      "ai": false
+    },
+    {
+      "step": 2,
+      "tool": "n8n",
+      "module": "Google Drive",
+      "does": "Download the file.",
+      "settings": "Download; keep original file id for linking",
+      "ai": false
+    },
+    {
+      "step": 3,
+      "tool": "n8n",
+      "module": "Code",
+      "does": "Extract text (via a text-extraction helper/API) and split into chunks under the model limit.",
+      "settings": "JavaScript; chunk size ~6000 chars with overlap 200",
+      "ai": false
+    },
+    {
+      "step": 4,
+      "tool": "n8n",
+      "module": "OpenAI",
+      "does": "Summarize each chunk, then produce the final structured brief (AI step, see ai_step).",
+      "settings": "Chat model, temperature 0.2; JSON response format",
+      "ai": true
+    },
+    {
+      "step": 5,
+      "tool": "n8n",
+      "module": "Notion",
+      "does": "Create a brief page with summary, key points, risks, and the source link.",
+      "settings": "Create page in the 'Document Briefs' database",
+      "ai": false
+    },
+    {
+      "step": 6,
+      "tool": "n8n",
+      "module": "Slack",
+      "does": "Notify #docs with the brief title and one-line takeaway.",
+      "settings": "Channel #docs",
+      "ai": false
+    },
+    {
+      "step": 7,
+      "tool": "n8n",
+      "module": "Google Drive",
+      "does": "Move the source file to Inbox/Documents/processed.",
+      "settings": "Move file; keeps the intake folder clean",
+      "ai": false
+    }
+  ],
+  "ai_step": {
+    "prompt": "You are a document-briefing assistant. Produce a structured brief from document text.\n\nInput fields: file_name, document_text (may be one chunk of a longer document; chunk_index and chunk_total say which).\n\nRules:\n- tldr: the single most important takeaway in one sentence, faithful to the text.\n- key_points: 3-7 bullets, each a claim actually made in the text (no outside knowledge).\n- action_items: commitments or deadlines stated in the text, with owner/date when given; empty list if none.\n- risks: risks, open questions, or contradictions the text itself raises; empty list if none.\n- If the text is too short or empty, say so in tldr and return empty lists.\n\nReturn ONLY a JSON object matching the output schema. No markdown, no extra keys.",
+    "output_schema": {
+      "type": "object",
+      "required": [
+        "tldr",
+        "key_points",
+        "action_items",
+        "risks"
+      ],
+      "properties": {
+        "tldr": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "key_points": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 0,
+          "maxItems": 7
+        },
+        "action_items": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "risks": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "examples": [
+      {
+        "input": {
+          "file_name": "vendor-proposal.pdf",
+          "document_text": "Proposal: migrate hosting to VendorCloud by March 2027. Cost 18k/year vs current 25k. Migration needs 2 weeks downtime window. Risk: legacy database version unsupported after June.",
+          "chunk_index": 1,
+          "chunk_total": 1
+        },
+        "output": {
+          "tldr": "VendorCloud proposes a March 2027 hosting migration saving 7k/year, but it needs a downtime window and the legacy database loses support in June.",
+          "key_points": [
+            "Migration target date: March 2027",
+            "Cost: 18k/year vs current 25k/year",
+            "Migration requires a 2-week downtime window"
+          ],
+          "action_items": [
+            "Schedule the migration downtime window before March 2027"
+          ],
+          "risks": [
+            "Legacy database version unsupported after June"
+          ]
+        }
+      },
+      {
+        "input": {
+          "file_name": "scan.pdf",
+          "document_text": "",
+          "chunk_index": 1,
+          "chunk_total": 1
+        },
+        "output": {
+          "tldr": "No extractable text was found in this document, so no brief could be produced.",
+          "key_points": [],
+          "action_items": [],
+          "risks": []
+        }
+      }
+    ]
+  },
+  "data_contract": [
+    {
+      "field": "file_name",
+      "type": "string",
+      "example": "vendor-proposal.pdf"
+    },
+    {
+      "field": "tldr",
+      "type": "string",
+      "example": "VendorCloud proposes a March 2027 migration saving 7k/year."
+    },
+    {
+      "field": "notion_page_url",
+      "type": "string",
+      "example": "https://www.notion.so/example-page"
+    }
+  ],
+  "failure_plan": {
+    "retries": "Download and Notion steps retry twice; chunk summarization retries once per chunk.",
+    "dead_letter": "Files that fail text extraction move to Inbox/Documents/failed with a Slack note.",
+    "human_review": "Briefs whose source text was under 200 characters are flagged 'low source text' in Notion for a human check."
+  },
+  "test_checklist": [
+    {
+      "case": "Normal proposal PDF",
+      "input": "5-page PDF dropped into the intake folder",
+      "expected": "Notion brief created with tldr and key points; Slack notified; file moved to processed"
+    },
+    {
+      "case": "Scanned image PDF",
+      "input": "PDF with no extractable text",
+      "expected": "Brief states no text found; file flagged for human review"
+    },
+    {
+      "case": "Very long document",
+      "input": "80-page report",
+      "expected": "Chunked summarization completes; brief covers the whole document"
+    },
+    {
+      "case": "Unsupported file type",
+      "input": "PNG dropped into the folder",
+      "expected": "Trigger filter ignores it; no brief created"
+    },
+    {
+      "case": "Notion API failure",
+      "input": "Notion returns 500",
+      "expected": "Retry, then file stays unprocessed and the failure is posted to #docs"
+    }
+  ],
+  "cost_notes": "About 7 operations plus one AI call per chunk. A 5-page document is typically 2-4 chunks; cost scales with document length, so cap chunk count for very large files."
+}

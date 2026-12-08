@@ -1,0 +1,283 @@
+{
+  "name": "Invoice Intake to Accounting",
+  "description": "Extract fields from invoice PDFs arriving by email, validate totals, and create a draft entry in the accounting system.",
+  "trigger": {
+    "tool": "n8n",
+    "event": "Gmail Trigger (new email with attachment)",
+    "filters": [
+      "Has attachment with .pdf extension",
+      "Subject or body contains 'invoice' or 'bill' (case-insensitive)"
+    ]
+  },
+  "nodes": [
+    {
+      "step": 1,
+      "tool": "n8n",
+      "module": "Gmail Trigger",
+      "does": "Watch the finance inbox for new mail with PDF attachments.",
+      "settings": "Poll every 5 minutes; download attachments",
+      "ai": false
+    },
+    {
+      "step": 2,
+      "tool": "n8n",
+      "module": "Google Drive",
+      "does": "Archive the original PDF under Finance/Invoices/YYYY-MM.",
+      "settings": "Upload binary data; filename = message id + original name",
+      "ai": false
+    },
+    {
+      "step": 3,
+      "tool": "n8n",
+      "module": "HTTP Request",
+      "does": "Send the PDF to a document-extraction API (or an OCR endpoint) and get raw text back.",
+      "settings": "POST multipart; header auth from credentials; timeout 60s",
+      "ai": false
+    },
+    {
+      "step": 4,
+      "tool": "n8n",
+      "module": "OpenAI",
+      "does": "Turn raw invoice text into structured fields (AI step, see ai_step).",
+      "settings": "Chat model, temperature 0; response format JSON",
+      "ai": true
+    },
+    {
+      "step": 5,
+      "tool": "n8n",
+      "module": "Code",
+      "does": "Validate arithmetic: line items sum to subtotal, subtotal + tax = total (tolerance 0.02).",
+      "settings": "JavaScript; output valid=true/false plus a list of mismatches",
+      "ai": false
+    },
+    {
+      "step": 6,
+      "tool": "n8n",
+      "module": "IF",
+      "does": "Route valid invoices to accounting; route mismatches to human review.",
+      "settings": "Condition: valid is true AND currency is known",
+      "ai": false
+    },
+    {
+      "step": 7,
+      "tool": "n8n",
+      "module": "HTTP Request",
+      "does": "Create a draft bill in the accounting API (e.g. QuickBooks/Xero REST API).",
+      "settings": "POST bill with vendor, dates, lines, tax; store the returned bill id",
+      "ai": false
+    },
+    {
+      "step": 8,
+      "tool": "n8n",
+      "module": "Google Sheets",
+      "does": "Log the outcome: file name, vendor, total, bill id or review reason.",
+      "settings": "Append row to 'invoice_log'",
+      "ai": false
+    }
+  ],
+  "ai_step": {
+    "prompt": "You are an accounts-payable extraction assistant. Convert raw invoice text into structured data.\n\nInput: the full OCR text of one invoice PDF.\n\nRules:\n- Copy values exactly as printed; never compute or 'fix' a total. If a field is absent, use null.\n- Dates must be ISO format YYYY-MM-DD. Convert '08 Dec 2026' to '2026-12-08'.\n- Money fields are numbers without currency symbols or thousands separators.\n- line_items: one entry per printed line with description, quantity, unit_price, amount.\n- confidence is your honest estimate (0-1) that every field is correct; use below 0.7 when text is garbled.\n\nReturn ONLY a JSON object matching the output schema. No markdown, no extra keys.",
+    "output_schema": {
+      "type": "object",
+      "required": [
+        "vendor",
+        "invoice_number",
+        "issue_date",
+        "due_date",
+        "currency",
+        "subtotal",
+        "tax",
+        "total",
+        "line_items",
+        "confidence"
+      ],
+      "properties": {
+        "vendor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "invoice_number": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "issue_date": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date"
+        },
+        "due_date": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date"
+        },
+        "currency": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "subtotal": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "tax": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "total": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "line_items": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "description",
+              "quantity",
+              "unit_price",
+              "amount"
+            ],
+            "properties": {
+              "description": {
+                "type": "string"
+              },
+              "quantity": {
+                "type": "number"
+              },
+              "unit_price": {
+                "type": "number"
+              },
+              "amount": {
+                "type": "number"
+              }
+            }
+          }
+        },
+        "confidence": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        }
+      }
+    },
+    "examples": [
+      {
+        "input": {
+          "ocr_text": "ACME CLOUD LTD\nInvoice INV-1042\nIssued 01 Dec 2026  Due 31 Dec 2026\nHosting (Dec)  1 x 120.00 = 120.00\nSupport  2 x 15.00 = 30.00\nSubtotal 150.00  VAT 30.00  Total EUR 180.00"
+        },
+        "output": {
+          "vendor": "ACME CLOUD LTD",
+          "invoice_number": "INV-1042",
+          "issue_date": "2026-12-01",
+          "due_date": "2026-12-31",
+          "currency": "EUR",
+          "subtotal": 150.0,
+          "tax": 30.0,
+          "total": 180.0,
+          "line_items": [
+            {
+              "description": "Hosting (Dec)",
+              "quantity": 1,
+              "unit_price": 120.0,
+              "amount": 120.0
+            },
+            {
+              "description": "Support",
+              "quantity": 2,
+              "unit_price": 15.0,
+              "amount": 30.0
+            }
+          ],
+          "confidence": 0.97
+        }
+      },
+      {
+        "input": {
+          "ocr_text": "Invoice #77\nTotal due: $59.99\n(thank you)"
+        },
+        "output": {
+          "vendor": null,
+          "invoice_number": "77",
+          "issue_date": null,
+          "due_date": null,
+          "currency": "USD",
+          "subtotal": null,
+          "tax": null,
+          "total": 59.99,
+          "line_items": [],
+          "confidence": 0.55
+        }
+      }
+    ]
+  },
+  "data_contract": [
+    {
+      "field": "invoice_number",
+      "type": "string",
+      "example": "INV-1042"
+    },
+    {
+      "field": "total",
+      "type": "number",
+      "example": 180.0
+    },
+    {
+      "field": "currency",
+      "type": "string",
+      "example": "EUR"
+    },
+    {
+      "field": "bill_id",
+      "type": "string",
+      "example": "qb-58213"
+    }
+  ],
+  "failure_plan": {
+    "retries": "Extraction and accounting calls retry 3 times; a 4xx response from the accounting API is not retried and goes straight to review.",
+    "dead_letter": "Unprocessable PDFs stay in Drive under Finance/Invoices/failed with a log row explaining why.",
+    "human_review": "Arithmetic mismatches, confidence below 0.7, or a missing vendor route to the finance reviewer with the PDF link attached."
+  },
+  "test_checklist": [
+    {
+      "case": "Clean invoice",
+      "input": "Email with a well-formed PDF invoice, totals consistent",
+      "expected": "Draft bill created in accounting; log row shows the bill id"
+    },
+    {
+      "case": "Total mismatch",
+      "input": "PDF where line items sum to less than the printed total",
+      "expected": "No bill created; invoice routed to human review with the mismatch listed"
+    },
+    {
+      "case": "Non-invoice PDF",
+      "input": "Email with a PDF brochure, no totals",
+      "expected": "Extraction confidence low; routed to review, no bill created"
+    },
+    {
+      "case": "Email without attachment",
+      "input": "Email mentioning 'invoice' but no PDF attached",
+      "expected": "Trigger filter ignores it; no run starts"
+    },
+    {
+      "case": "Same invoice sent twice",
+      "input": "Identical PDF emailed twice",
+      "expected": "Second copy detected by invoice_number + vendor; logged as duplicate, no second bill"
+    }
+  ],
+  "cost_notes": "Roughly 8 operations plus one extraction call and one AI call per invoice. OCR/extraction APIs usually bill per page, so cost scales with page count, not with n8n executions."
+}

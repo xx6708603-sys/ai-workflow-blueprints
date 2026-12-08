@@ -1,0 +1,176 @@
+{
+  "name": "Order Fulfillment Notice",
+  "description": "Send customers a clear shipping notice with tracking details the moment an order is marked shipped, in their language.",
+  "trigger": {
+    "tool": "Make",
+    "event": "Webhooks > Custom webhook (order shipped)",
+    "filters": [
+      "Payload status is 'shipped'",
+      "Tracking number is present"
+    ]
+  },
+  "nodes": [
+    {
+      "step": 1,
+      "tool": "Make",
+      "module": "Webhooks",
+      "does": "Receive the shipped-order webhook from the store/OMS.",
+      "settings": "Custom webhook; JSON payload",
+      "ai": false
+    },
+    {
+      "step": 2,
+      "tool": "Make",
+      "module": "Tools",
+      "does": "Set variables: customer email, carrier, tracking URL template.",
+      "settings": "Set multiple variables; carrier URL map for the carriers you use",
+      "ai": false
+    },
+    {
+      "step": 3,
+      "tool": "Make",
+      "module": "OpenAI",
+      "does": "Write the shipping email in the customer's language and tone (AI step, see ai_step).",
+      "settings": "Create a chat completion; temperature 0.3; JSON response format",
+      "ai": true
+    },
+    {
+      "step": 4,
+      "tool": "Make",
+      "module": "Gmail",
+      "does": "Send the shipping email with tracking link and delivery estimate.",
+      "settings": "Send an email; from the store address; reply-to support",
+      "ai": false
+    },
+    {
+      "step": 5,
+      "tool": "Make",
+      "module": "Google Sheets",
+      "does": "Log the notice: order id, tracking number, sent timestamp.",
+      "settings": "Add a row to 'fulfillment_log'",
+      "ai": false
+    },
+    {
+      "step": 6,
+      "tool": "Make",
+      "module": "Slack",
+      "does": "Alert #ops when the carrier is unknown or the email bounces.",
+      "settings": "Create a message; error-handler route",
+      "ai": false
+    }
+  ],
+  "ai_step": {
+    "prompt": "You are a customer-communications writer for an online store. Write one shipping notification email.\n\nInput fields: customer_first_name, order_id, items (list of names), carrier, tracking_number, tracking_url, estimated_delivery (date or null), language (e.g. 'en', 'de', 'zh').\n\nRules:\n- Write subject and body in the customer's language. Keep the body under 150 words.\n- Include the order id, carrier, tracking number, and tracking link exactly as given. Never invent a delivery date: if estimated_delivery is null, say the carrier page shows the latest estimate.\n- Tone: warm and plain. No marketing upsells, no discount codes.\n- End with one line telling the customer how to reach support.\n\nReturn ONLY a JSON object matching the output schema. No markdown, no extra keys.",
+    "output_schema": {
+      "type": "object",
+      "required": [
+        "subject",
+        "body"
+      ],
+      "properties": {
+        "subject": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "body": {
+          "type": "string",
+          "maxLength": 1500
+        }
+      }
+    },
+    "examples": [
+      {
+        "input": {
+          "customer_first_name": "Ana",
+          "order_id": "ORD-2214",
+          "items": [
+            "Mug Blue x2",
+            "Tea Box"
+          ],
+          "carrier": "DHL",
+          "tracking_number": "00340434161094000001",
+          "tracking_url": "https://tracking.example/00340434161094000001",
+          "estimated_delivery": "2026-12-11",
+          "language": "en"
+        },
+        "output": {
+          "subject": "Your order ORD-2214 is on its way",
+          "body": "Hi Ana,\n\nGood news — your order ORD-2214 (Mug Blue x2, Tea Box) has shipped with DHL.\n\nTracking number: 00340434161094000001\nTrack your parcel: https://tracking.example/00340434161094000001\nEstimated delivery: 2026-12-11\n\nQuestions? Just reply to this email and our support team will help.\n\nThanks for ordering with us!"
+        }
+      },
+      {
+        "input": {
+          "customer_first_name": "Ben",
+          "order_id": "ORD-2215",
+          "items": [
+            "Notebook x3"
+          ],
+          "carrier": "LocalPost",
+          "tracking_number": "LP-88213",
+          "tracking_url": "https://tracking.example/LP-88213",
+          "estimated_delivery": null,
+          "language": "en"
+        },
+        "output": {
+          "subject": "Your order ORD-2215 has shipped",
+          "body": "Hi Ben,\n\nYour order ORD-2215 (Notebook x3) has shipped with LocalPost.\n\nTracking number: LP-88213\nTrack your parcel: https://tracking.example/LP-88213\nThe carrier page shows the latest delivery estimate.\n\nQuestions? Just reply to this email and our support team will help.\n\nThanks for ordering with us!"
+        }
+      }
+    ]
+  },
+  "data_contract": [
+    {
+      "field": "order_id",
+      "type": "string",
+      "example": "ORD-2214"
+    },
+    {
+      "field": "tracking_number",
+      "type": "string",
+      "example": "00340434161094000001"
+    },
+    {
+      "field": "subject",
+      "type": "string",
+      "example": "Your order ORD-2214 is on its way"
+    },
+    {
+      "field": "sent_at",
+      "type": "string",
+      "example": "2026-12-08T10:15:00Z"
+    }
+  ],
+  "failure_plan": {
+    "retries": "Email send retries twice; webhook replays are deduped by order_id + tracking_number in the log sheet.",
+    "dead_letter": "Orders whose email fails twice are logged with status=failed and surfaced in #ops.",
+    "human_review": "Unknown carriers and missing tracking URLs go to #ops for a manual notice instead of sending a broken link."
+  },
+  "test_checklist": [
+    {
+      "case": "Standard shipment",
+      "input": "Shipped webhook with carrier and tracking",
+      "expected": "Customer receives the email in their language with a working tracking link"
+    },
+    {
+      "case": "No delivery estimate",
+      "input": "Webhook with estimated_delivery null",
+      "expected": "Email points to the carrier page instead of inventing a date"
+    },
+    {
+      "case": "Duplicate webhook",
+      "input": "Same shipped event delivered twice",
+      "expected": "Only one email sent; second run deduped"
+    },
+    {
+      "case": "Missing tracking number",
+      "input": "Shipped webhook without tracking",
+      "expected": "Filter blocks the run; #ops alerted to fix the source data"
+    },
+    {
+      "case": "Non-English customer",
+      "input": "Customer language 'de'",
+      "expected": "Subject and body are in German; tracking details unchanged"
+    }
+  ],
+  "cost_notes": "About 6 operations per shipment plus one short AI call. At high volume, replace the AI step with templates per language and keep AI only for edge cases."
+}

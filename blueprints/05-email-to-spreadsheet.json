@@ -1,0 +1,244 @@
+{
+  "name": "Email to Spreadsheet Log",
+  "description": "Parse structured order emails into spreadsheet rows so orders stop living in an inbox.",
+  "trigger": {
+    "tool": "Make",
+    "event": "Gmail > Watch emails",
+    "filters": [
+      "Subject starts with 'Order' or label 'orders' applied",
+      "Sender is on the allowlist of order senders"
+    ]
+  },
+  "nodes": [
+    {
+      "step": 1,
+      "tool": "Make",
+      "module": "Gmail",
+      "does": "Watch the orders inbox/label for new mail.",
+      "settings": "Watch emails module; folder INBOX; label orders",
+      "ai": false
+    },
+    {
+      "step": 2,
+      "tool": "Make",
+      "module": "Tools",
+      "does": "Set variables: message id, received date, plain-text body.",
+      "settings": "Set multiple variables; strip HTML via the text parser if needed",
+      "ai": false
+    },
+    {
+      "step": 3,
+      "tool": "Make",
+      "module": "OpenAI",
+      "does": "Extract order fields from the email body (AI step, see ai_step).",
+      "settings": "Create a chat completion; temperature 0; JSON response format",
+      "ai": true
+    },
+    {
+      "step": 4,
+      "tool": "Make",
+      "module": "Google Sheets",
+      "does": "Search the sheet for the order id to prevent duplicates.",
+      "settings": "Search rows by order_id column",
+      "ai": false
+    },
+    {
+      "step": 5,
+      "tool": "Make",
+      "module": "Router",
+      "does": "Route: new order -> append; duplicate -> update status only.",
+      "settings": "Router with two filtered routes",
+      "ai": false
+    },
+    {
+      "step": 6,
+      "tool": "Make",
+      "module": "Google Sheets",
+      "does": "Append or update the order row.",
+      "settings": "Add a row / Update a row with extracted fields",
+      "ai": false
+    },
+    {
+      "step": 7,
+      "tool": "Make",
+      "module": "Slack",
+      "does": "Notify #orders when an order total exceeds the threshold.",
+      "settings": "Create a message; filter total > 500",
+      "ai": false
+    }
+  ],
+  "ai_step": {
+    "prompt": "You are an order-email parser. Extract structured order data from one email.\n\nInput fields: subject, body (plain text), received_date.\n\nRules:\n- order_id: copy exactly as printed (e.g. 'ORD-2214'); null if absent.\n- items: one entry per product line with name, quantity, unit_price. Merge duplicate lines for the same product by summing quantity.\n- total: the final amount the customer pays, as a number. If only line items are given, sum them and set total_computed=true.\n- customer_email: the buyer's email from the body or headers; null if absent.\n- status is one of: new, paid, shipped, cancelled, unknown. Default to new for order confirmations.\n\nReturn ONLY a JSON object matching the output schema. No markdown, no extra keys.",
+    "output_schema": {
+      "type": "object",
+      "required": [
+        "order_id",
+        "customer_email",
+        "items",
+        "total",
+        "total_computed",
+        "status"
+      ],
+      "properties": {
+        "order_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "customer_email": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "name",
+              "quantity",
+              "unit_price"
+            ],
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "quantity": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "unit_price": {
+                "type": "number"
+              }
+            }
+          }
+        },
+        "total": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "total_computed": {
+          "type": "boolean"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "new",
+            "paid",
+            "shipped",
+            "cancelled",
+            "unknown"
+          ]
+        }
+      }
+    },
+    "examples": [
+      {
+        "input": {
+          "subject": "Order ORD-2214 confirmed",
+          "body": "Thanks Ana (ana@shop.example)! 2 x Mug Blue @ 12.50, 1 x Tea Box @ 9.00. Total paid: 34.00 EUR.",
+          "received_date": "2026-12-08"
+        },
+        "output": {
+          "order_id": "ORD-2214",
+          "customer_email": "ana@shop.example",
+          "items": [
+            {
+              "name": "Mug Blue",
+              "quantity": 2,
+              "unit_price": 12.5
+            },
+            {
+              "name": "Tea Box",
+              "quantity": 1,
+              "unit_price": 9.0
+            }
+          ],
+          "total": 34.0,
+          "total_computed": false,
+          "status": "paid"
+        }
+      },
+      {
+        "input": {
+          "subject": "Order received",
+          "body": "New order: 3 x Notebook @ 4.00. Customer: ben@mail.example. Please confirm.",
+          "received_date": "2026-12-08"
+        },
+        "output": {
+          "order_id": null,
+          "customer_email": "ben@mail.example",
+          "items": [
+            {
+              "name": "Notebook",
+              "quantity": 3,
+              "unit_price": 4.0
+            }
+          ],
+          "total": 12.0,
+          "total_computed": true,
+          "status": "new"
+        }
+      }
+    ]
+  },
+  "data_contract": [
+    {
+      "field": "order_id",
+      "type": "string",
+      "example": "ORD-2214"
+    },
+    {
+      "field": "total",
+      "type": "number",
+      "example": 34.0
+    },
+    {
+      "field": "status",
+      "type": "string",
+      "example": "paid"
+    },
+    {
+      "field": "sheet_row",
+      "type": "integer",
+      "example": 128
+    }
+  ],
+  "failure_plan": {
+    "retries": "Sheet writes retry twice; Gmail watch uses Make's built-in polling retry.",
+    "dead_letter": "Emails that fail parsing are labeled 'orders/failed' in Gmail for manual entry.",
+    "human_review": "Orders with order_id=null or total=null are appended with status 'needs_review' and flagged in #orders."
+  },
+  "test_checklist": [
+    {
+      "case": "Standard order email",
+      "input": "Confirmation email with id, items, total",
+      "expected": "One new row appended with all fields; no duplicate on re-run"
+    },
+    {
+      "case": "Duplicate order email",
+      "input": "Same order id emailed again with status shipped",
+      "expected": "Existing row updated to shipped; no second row"
+    },
+    {
+      "case": "Missing order id",
+      "input": "Order email without an id",
+      "expected": "Row appended with needs_review status; Slack flag posted"
+    },
+    {
+      "case": "Non-order email",
+      "input": "Newsletter arriving in the same inbox",
+      "expected": "Sender/subject filter drops it; no row created"
+    },
+    {
+      "case": "Large order",
+      "input": "Order total above 500",
+      "expected": "Row appended and #orders notified"
+    }
+  ],
+  "cost_notes": "About 7 operations per email plus one small AI call. Make's Gmail polling interval drives latency; Sheets API quotas are the practical ceiling at high volume."
+}

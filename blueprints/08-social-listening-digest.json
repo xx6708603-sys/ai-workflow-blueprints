@@ -1,0 +1,240 @@
+{
+  "name": "Social Listening Daily Digest",
+  "description": "Collect brand mentions from public feeds each morning, cluster them by theme with AI, and post one digest instead of a noisy stream.",
+  "trigger": {
+    "tool": "n8n",
+    "event": "Schedule Trigger (daily 08:00)",
+    "filters": [
+      "Runs once per day in the workspace timezone",
+      "Skips when the previous digest is still running"
+    ]
+  },
+  "nodes": [
+    {
+      "step": 1,
+      "tool": "n8n",
+      "module": "Schedule Trigger",
+      "does": "Start the daily collection at 08:00.",
+      "settings": "Cron 0 8 * * *",
+      "ai": false
+    },
+    {
+      "step": 2,
+      "tool": "n8n",
+      "module": "HTTP Request",
+      "does": "Fetch mentions from a listening API or RSS/search endpoints you have access to.",
+      "settings": "GET with API key from credentials; last 24h window",
+      "ai": false
+    },
+    {
+      "step": 3,
+      "tool": "n8n",
+      "module": "Code",
+      "does": "Dedupe by URL, drop your own accounts, cap at 100 mentions.",
+      "settings": "JavaScript; sort newest first",
+      "ai": false
+    },
+    {
+      "step": 4,
+      "tool": "n8n",
+      "module": "OpenAI",
+      "does": "Cluster mentions into themes with sentiment (AI step, see ai_step).",
+      "settings": "Chat model, temperature 0.2; JSON response format",
+      "ai": true
+    },
+    {
+      "step": 5,
+      "tool": "n8n",
+      "module": "IF",
+      "does": "If any theme is a complaint spike or crisis signal, escalate immediately.",
+      "settings": "Condition: crisis_signal is true",
+      "ai": false
+    },
+    {
+      "step": 6,
+      "tool": "n8n",
+      "module": "Slack",
+      "does": "Post the digest to #brand: themes, counts, top links, suggested replies.",
+      "settings": "Channel #brand; crisis branch also pings @oncall",
+      "ai": false
+    },
+    {
+      "step": 7,
+      "tool": "n8n",
+      "module": "Google Sheets",
+      "does": "Append daily theme counts for trend tracking.",
+      "settings": "Append row per theme: date, theme, count, sentiment",
+      "ai": false
+    }
+  ],
+  "ai_step": {
+    "prompt": "You are a brand-listening analyst. Cluster one day of social mentions into themes.\n\nInput: mentions — a list of {author, text, url, likes} objects about one brand.\n\nRules:\n- Group mentions into at most 6 themes. Name each theme in 2-4 words (e.g. 'shipping delays').\n- sentiment per theme: positive, mixed, negative, or neutral, based on the mentions in it.\n- top_links: the 1-2 highest-engagement URLs per theme, copied exactly.\n- crisis_signal=true only for safety issues, outages affecting many users, or viral negative threads.\n- suggested_action: one concrete next step per theme (reply, fix, amplify, monitor). Never draft deceptive replies.\n- If mentions is empty, return empty themes and crisis_signal=false.\n\nReturn ONLY a JSON object matching the output schema. No markdown, no extra keys.",
+    "output_schema": {
+      "type": "object",
+      "required": [
+        "themes",
+        "crisis_signal"
+      ],
+      "properties": {
+        "themes": {
+          "type": "array",
+          "maxItems": 6,
+          "items": {
+            "type": "object",
+            "required": [
+              "name",
+              "count",
+              "sentiment",
+              "top_links",
+              "suggested_action"
+            ],
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "count": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "sentiment": {
+                "type": "string",
+                "enum": [
+                  "positive",
+                  "mixed",
+                  "negative",
+                  "neutral"
+                ]
+              },
+              "top_links": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "suggested_action": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "crisis_signal": {
+          "type": "boolean"
+        }
+      }
+    },
+    "examples": [
+      {
+        "input": {
+          "mentions": [
+            {
+              "author": "@sam",
+              "text": "Love the new export feature, saved me an hour",
+              "url": "https://social.example/p/1",
+              "likes": 42
+            },
+            {
+              "author": "@jo",
+              "text": "Export is great but CSV dates are off by one day",
+              "url": "https://social.example/p/2",
+              "likes": 8
+            },
+            {
+              "author": "@kim",
+              "text": "Anyone else waiting 3 weeks for delivery??",
+              "url": "https://social.example/p/3",
+              "likes": 120
+            }
+          ]
+        },
+        "output": {
+          "themes": [
+            {
+              "name": "export feature praise",
+              "count": 2,
+              "sentiment": "mixed",
+              "top_links": [
+                "https://social.example/p/1",
+                "https://social.example/p/2"
+              ],
+              "suggested_action": "Thank both users; file the CSV date bug for engineering"
+            },
+            {
+              "name": "shipping delays",
+              "count": 1,
+              "sentiment": "negative",
+              "top_links": [
+                "https://social.example/p/3"
+              ],
+              "suggested_action": "Reply with a delivery-status check and escalate to support"
+            }
+          ],
+          "crisis_signal": false
+        }
+      },
+      {
+        "input": {
+          "mentions": []
+        },
+        "output": {
+          "themes": [],
+          "crisis_signal": false
+        }
+      }
+    ]
+  },
+  "data_contract": [
+    {
+      "field": "theme",
+      "type": "string",
+      "example": "shipping delays"
+    },
+    {
+      "field": "count",
+      "type": "integer",
+      "example": 14
+    },
+    {
+      "field": "sentiment",
+      "type": "string",
+      "example": "negative"
+    },
+    {
+      "field": "crisis_signal",
+      "type": "boolean",
+      "example": false
+    }
+  ],
+  "failure_plan": {
+    "retries": "Fetch step retries 3 times; if the listening API is down, post a 'digest skipped' note rather than failing silently.",
+    "dead_letter": "Raw mentions are saved to a sheet tab before clustering, so a failed AI step can be replayed.",
+    "human_review": "Crisis-signal digests require a human to approve any public reply; the workflow only alerts."
+  },
+  "test_checklist": [
+    {
+      "case": "Normal day",
+      "input": "40 mentions across 3 themes",
+      "expected": "Digest posted with 3 themes, counts, and links; trend sheet updated"
+    },
+    {
+      "case": "Quiet day",
+      "input": "Zero mentions in 24h",
+      "expected": "Digest states no mentions; no AI call wasted on empty input beyond the guard"
+    },
+    {
+      "case": "Crisis spike",
+      "input": "Many mentions of an outage in one hour",
+      "expected": "crisis_signal true; @oncall pinged in #brand"
+    },
+    {
+      "case": "Duplicate mentions",
+      "input": "Same post returned by two sources",
+      "expected": "Deduped by URL; counted once"
+    },
+    {
+      "case": "Listening API down",
+      "input": "Fetch returns 503 three times",
+      "expected": "'Digest skipped' note posted; raw failure logged"
+    }
+  ],
+  "cost_notes": "About 7 operations once a day plus one AI call over up to 100 short mentions. Listening API pricing (if any) dominates; the automation itself fits free tiers."
+}

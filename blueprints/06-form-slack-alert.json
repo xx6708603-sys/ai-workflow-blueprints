@@ -1,0 +1,110 @@
+{
+  "name": "Form Submission to Slack Alert",
+  "description": "Post every new form submission to Slack within seconds, with spam filtering and a spreadsheet backup. No AI step by design.",
+  "trigger": {
+    "tool": "n8n",
+    "event": "Webhook (POST /form-alert)",
+    "filters": [
+      "Honeypot field is empty",
+      "At least one of email/message is present"
+    ]
+  },
+  "nodes": [
+    {
+      "step": 1,
+      "tool": "n8n",
+      "module": "Webhook",
+      "does": "Receive the form POST (e.g. from Typeform/Google Forms via webhook or a site form).",
+      "settings": "Method POST; respond immediately 200",
+      "ai": false
+    },
+    {
+      "step": 2,
+      "tool": "n8n",
+      "module": "Code",
+      "does": "Validate and sanitize: trim fields, check email pattern, compute a spam score from link count.",
+      "settings": "JavaScript; output valid, spam_score, clean fields",
+      "ai": false
+    },
+    {
+      "step": 3,
+      "tool": "n8n",
+      "module": "IF",
+      "does": "Drop submissions that are invalid or look like spam (spam_score >= 3).",
+      "settings": "False branch ends the run",
+      "ai": false
+    },
+    {
+      "step": 4,
+      "tool": "n8n",
+      "module": "Slack",
+      "does": "Post a formatted alert to #leads with name, email, and message preview.",
+      "settings": "Channel #leads; truncate message preview to 300 chars",
+      "ai": false
+    },
+    {
+      "step": 5,
+      "tool": "n8n",
+      "module": "Google Sheets",
+      "does": "Append the full submission as a backup record.",
+      "settings": "Append row: timestamp, name, email, message, source page",
+      "ai": false
+    }
+  ],
+  "ai_step": null,
+  "data_contract": [
+    {
+      "field": "name",
+      "type": "string",
+      "example": "Ana Kim"
+    },
+    {
+      "field": "email",
+      "type": "string",
+      "example": "ana@shop.example"
+    },
+    {
+      "field": "spam_score",
+      "type": "integer",
+      "example": 0
+    },
+    {
+      "field": "source_page",
+      "type": "string",
+      "example": "/contact"
+    }
+  ],
+  "failure_plan": {
+    "retries": "Slack and Sheets steps retry 3 times with backoff.",
+    "dead_letter": "If Slack is down, the sheet row is still written and marked alert_sent=false for later replay.",
+    "human_review": "Borderline spam (score 2) is posted to a separate #leads-review channel instead of being dropped."
+  },
+  "test_checklist": [
+    {
+      "case": "Normal submission",
+      "input": "Valid form POST with name, email, message",
+      "expected": "Slack alert in #leads within seconds; sheet row appended"
+    },
+    {
+      "case": "Spam submission",
+      "input": "POST with 5 links in the message",
+      "expected": "Dropped at the IF step; no Slack alert, no sheet row"
+    },
+    {
+      "case": "Honeypot filled",
+      "input": "POST with the honeypot field set",
+      "expected": "Dropped immediately; no alert"
+    },
+    {
+      "case": "Missing email and message",
+      "input": "POST with only a name",
+      "expected": "Dropped as invalid; no alert"
+    },
+    {
+      "case": "Slack outage",
+      "input": "Slack API returns 500",
+      "expected": "Sheet row written with alert_sent=false; retry succeeds later"
+    }
+  ],
+  "cost_notes": "5 operations per submission and no AI cost — the cheapest blueprint in this set. n8n/Make free tiers handle typical contact-form volume easily."
+}

@@ -1,0 +1,209 @@
+{
+  "name": "Lead Capture to CRM with AI Scoring",
+  "description": "Score every website lead with AI, create the CRM record, and alert sales in Slack only for high-intent leads.",
+  "trigger": {
+    "tool": "n8n",
+    "event": "Webhook (POST /lead-form)",
+    "filters": [
+      "Content-Type is application/json",
+      "email field is present and matches an email pattern",
+      "honeypot field 'website' is empty"
+    ]
+  },
+  "nodes": [
+    {
+      "step": 1,
+      "tool": "n8n",
+      "module": "Webhook",
+      "does": "Receive the form submission from the website.",
+      "settings": "Method POST; respond 'When Last Node Finishes' is off, respond immediately with 200; path lead-form",
+      "ai": false
+    },
+    {
+      "step": 2,
+      "tool": "n8n",
+      "module": "Code",
+      "does": "Normalize fields: trim whitespace, lowercase the email, build a dedupe key from email + date.",
+      "settings": "JavaScript; return one item with email, name, company, message, source, dedupe_key",
+      "ai": false
+    },
+    {
+      "step": 3,
+      "tool": "n8n",
+      "module": "IF",
+      "does": "Drop spam and duplicates before any paid step runs.",
+      "settings": "Condition: email contains '@' AND honeypot is empty; false branch ends the run",
+      "ai": false
+    },
+    {
+      "step": 4,
+      "tool": "n8n",
+      "module": "OpenAI",
+      "does": "Score the lead 0-100 and classify intent (AI step, see ai_step).",
+      "settings": "Chat model, temperature 0; response format JSON; max tokens 300",
+      "ai": true
+    },
+    {
+      "step": 5,
+      "tool": "n8n",
+      "module": "Switch",
+      "does": "Route by score: hot (>=70), warm (40-69), cold (<40).",
+      "settings": "Three rules on the numeric score field",
+      "ai": false
+    },
+    {
+      "step": 6,
+      "tool": "n8n",
+      "module": "HubSpot",
+      "does": "Create or update the contact with score, segment, and the AI reason as a note.",
+      "settings": "Operation: contact upsert by email; map score to a custom number property",
+      "ai": false
+    },
+    {
+      "step": 7,
+      "tool": "n8n",
+      "module": "Slack",
+      "does": "Alert the #sales channel for hot leads with name, company, score, and reason.",
+      "settings": "Channel #sales; only on the hot branch; include a link to the CRM record",
+      "ai": false
+    },
+    {
+      "step": 8,
+      "tool": "n8n",
+      "module": "Google Sheets",
+      "does": "Log every accepted lead (including cold) for weekly review.",
+      "settings": "Append row: timestamp, email, score, segment, routed_to",
+      "ai": false
+    }
+  ],
+  "ai_step": {
+    "prompt": "You are a B2B lead-scoring assistant. Score one inbound website lead for a sales team.\n\nInput fields: name, email, company, company_size (may be empty), message, source.\n\nRules:\n- Score buying intent and fit from 0 to 100. A clear budget, timeline, or decision-maker role raises the score; a student, job-seeker, or vendor pitch lowers it.\n- segment is one of: hot, warm, cold, not_a_lead. Use not_a_lead for job applications, support requests, and spam.\n- reason must cite evidence from the message in one short sentence. Never invent facts that are not in the input.\n- next_action is one of: call_within_1h, email_nurture, manual_review, ignore.\n- If the message is empty, score on company fit only and set next_action to manual_review.\n\nReturn ONLY a JSON object matching the output schema. No markdown, no extra keys.",
+    "output_schema": {
+      "type": "object",
+      "required": [
+        "score",
+        "segment",
+        "reason",
+        "next_action"
+      ],
+      "properties": {
+        "score": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "segment": {
+          "type": "string",
+          "enum": [
+            "hot",
+            "warm",
+            "cold",
+            "not_a_lead"
+          ]
+        },
+        "reason": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "next_action": {
+          "type": "string",
+          "enum": [
+            "call_within_1h",
+            "email_nurture",
+            "manual_review",
+            "ignore"
+          ]
+        }
+      }
+    },
+    "examples": [
+      {
+        "input": {
+          "name": "Marta Ruiz",
+          "email": "marta@acme-logistics.example",
+          "company": "Acme Logistics",
+          "company_size": "120",
+          "message": "We need route-planning software for 40 trucks before Q3. Budget approved, I lead operations. Can we talk this week?",
+          "source": "pricing-page"
+        },
+        "output": {
+          "score": 88,
+          "segment": "hot",
+          "reason": "Operations lead with approved budget, 40-truck fleet, and a Q3 deadline.",
+          "next_action": "call_within_1h"
+        }
+      },
+      {
+        "input": {
+          "name": "Tom Lee",
+          "email": "tom.lee@university.example",
+          "company": "",
+          "company_size": "",
+          "message": "Hi, I am writing a thesis on logistics software. Could you share pricing for students?",
+          "source": "blog"
+        },
+        "output": {
+          "score": 12,
+          "segment": "not_a_lead",
+          "reason": "Student research request with no buying role or budget.",
+          "next_action": "ignore"
+        }
+      }
+    ]
+  },
+  "data_contract": [
+    {
+      "field": "email",
+      "type": "string",
+      "example": "marta@acme-logistics.example"
+    },
+    {
+      "field": "score",
+      "type": "integer",
+      "example": 88
+    },
+    {
+      "field": "segment",
+      "type": "string",
+      "example": "hot"
+    },
+    {
+      "field": "dedupe_key",
+      "type": "string",
+      "example": "marta@acme-logistics.example|2026-12-08"
+    }
+  ],
+  "failure_plan": {
+    "retries": "Webhook and CRM steps retry 3 times with exponential backoff; the AI step retries twice on timeout, then falls through to manual review.",
+    "dead_letter": "Failed runs append the raw payload to the 'lead_dead_letter' sheet tab with the error message.",
+    "human_review": "Leads scoring 40-69 with next_action=manual_review, and any AI parse failure, go to the #sales-review Slack channel for a human decision."
+  },
+  "test_checklist": [
+    {
+      "case": "Hot lead end to end",
+      "input": "Form submit with budget and deadline in the message",
+      "expected": "CRM contact created, score >= 70, Slack alert posted in #sales, row logged"
+    },
+    {
+      "case": "Cold lead stays quiet",
+      "input": "Form submit asking a general question, no company",
+      "expected": "CRM contact created, no Slack alert, row logged as cold"
+    },
+    {
+      "case": "Duplicate submission",
+      "input": "Same email submitted twice within one minute",
+      "expected": "Second run is deduped; only one CRM contact and one alert"
+    },
+    {
+      "case": "Missing email",
+      "input": "Form submit with an empty email field",
+      "expected": "Run stops at the IF step; nothing reaches the CRM or Slack"
+    },
+    {
+      "case": "AI step timeout",
+      "input": "AI provider returns a timeout error",
+      "expected": "Lead is written to the dead-letter tab and flagged for human review; no lead is lost"
+    }
+  ],
+  "cost_notes": "About 8 operations per lead in n8n/Make terms. The AI call dominates cost (a few hundred tokens per lead); the free tiers of n8n Cloud and Make cover low-volume sites, but CRM API rate limits bind first at high volume."
+}

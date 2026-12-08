@@ -1,0 +1,222 @@
+{
+  "name": "Support Ticket Triage",
+  "description": "Classify each new support ticket by category, urgency, and sentiment; assign an owner and draft a first reply for approval.",
+  "trigger": {
+    "tool": "Make",
+    "event": "Webhooks > Custom webhook (new ticket)",
+    "filters": [
+      "Payload contains ticket_id and body",
+      "Channel is email or web form (not internal notes)"
+    ]
+  },
+  "nodes": [
+    {
+      "step": 1,
+      "tool": "Make",
+      "module": "Webhooks",
+      "does": "Receive the new-ticket webhook from the helpdesk.",
+      "settings": "Custom webhook; JSON payload with ticket_id, subject, body, requester",
+      "ai": false
+    },
+    {
+      "step": 2,
+      "tool": "Make",
+      "module": "Tools",
+      "does": "Set variables: normalized subject, requester domain, ticket URL.",
+      "settings": "Set multiple variables module",
+      "ai": false
+    },
+    {
+      "step": 3,
+      "tool": "Make",
+      "module": "OpenAI",
+      "does": "Classify the ticket and draft a first reply (AI step, see ai_step).",
+      "settings": "Create a chat completion; temperature 0.2; JSON response format",
+      "ai": true
+    },
+    {
+      "step": 4,
+      "tool": "Make",
+      "module": "Router",
+      "does": "Route by urgency: urgent, normal, low; plus a billing route.",
+      "settings": "Router with 4 filtered routes on category/urgency fields",
+      "ai": false
+    },
+    {
+      "step": 5,
+      "tool": "Make",
+      "module": "HTTP",
+      "does": "Update the ticket in the helpdesk API: category, priority, assignee, draft reply as internal note.",
+      "settings": "Make an API call (PATCH) with token auth from the connection",
+      "ai": false
+    },
+    {
+      "step": 6,
+      "tool": "Make",
+      "module": "Slack",
+      "does": "Post urgent tickets to #support-urgent with the AI summary.",
+      "settings": "Create a message; only on the urgent route",
+      "ai": false
+    },
+    {
+      "step": 7,
+      "tool": "Make",
+      "module": "Google Sheets",
+      "does": "Log triage decisions for weekly quality review.",
+      "settings": "Add a row: ticket_id, category, urgency, assignee, confidence",
+      "ai": false
+    }
+  ],
+  "ai_step": {
+    "prompt": "You are a support-triage assistant for a SaaS product. Classify one customer ticket and draft a first reply.\n\nInput fields: subject, body, requester_plan (free/pro/enterprise or empty), previous_tickets (count).\n\nRules:\n- category is one of: billing, bug, how_to, account_access, feature_request, other.\n- urgency: urgent only when the customer is blocked from work, data is at risk, or money was charged wrongly; otherwise normal or low.\n- sentiment: positive, neutral, frustrated, or angry, judged from wording only.\n- draft_reply: a helpful first response in the customer's language, under 120 words, that acknowledges the issue and states the next step. Never promise a fix date or a refund.\n- confidence below 0.6 means a human should re-triage; say so via needs_human=true.\n\nReturn ONLY a JSON object matching the output schema. No markdown, no extra keys.",
+    "output_schema": {
+      "type": "object",
+      "required": [
+        "category",
+        "urgency",
+        "sentiment",
+        "summary",
+        "draft_reply",
+        "needs_human",
+        "confidence"
+      ],
+      "properties": {
+        "category": {
+          "type": "string",
+          "enum": [
+            "billing",
+            "bug",
+            "how_to",
+            "account_access",
+            "feature_request",
+            "other"
+          ]
+        },
+        "urgency": {
+          "type": "string",
+          "enum": [
+            "urgent",
+            "normal",
+            "low"
+          ]
+        },
+        "sentiment": {
+          "type": "string",
+          "enum": [
+            "positive",
+            "neutral",
+            "frustrated",
+            "angry"
+          ]
+        },
+        "summary": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "draft_reply": {
+          "type": "string",
+          "maxLength": 900
+        },
+        "needs_human": {
+          "type": "boolean"
+        },
+        "confidence": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        }
+      }
+    },
+    "examples": [
+      {
+        "input": {
+          "subject": "Charged twice this month",
+          "body": "My card shows two charges of $49 on Dec 1. Please refund one.",
+          "requester_plan": "pro",
+          "previous_tickets": 0
+        },
+        "output": {
+          "category": "billing",
+          "urgency": "urgent",
+          "sentiment": "frustrated",
+          "summary": "Customer reports a duplicate $49 charge on Dec 1 and requests a refund of one charge.",
+          "draft_reply": "Hi, thanks for flagging this — a duplicate charge is on us to fix. I've escalated your ticket to our billing team to review the two Dec 1 charges, and they'll confirm the outcome by email. Sorry for the trouble.",
+          "needs_human": true,
+          "confidence": 0.93
+        }
+      },
+      {
+        "input": {
+          "subject": "How do I export a report?",
+          "body": "I want a CSV of last month's numbers. Where is the export button?",
+          "requester_plan": "free",
+          "previous_tickets": 2
+        },
+        "output": {
+          "category": "how_to",
+          "urgency": "low",
+          "sentiment": "neutral",
+          "summary": "Customer asks where to export last month's report as CSV.",
+          "draft_reply": "Hi! Open Reports, pick last month, then use the Export button at the top right and choose CSV. If the button isn't visible, check that your role allows exports, and let us know what you see.",
+          "needs_human": false,
+          "confidence": 0.9
+        }
+      }
+    ]
+  },
+  "data_contract": [
+    {
+      "field": "ticket_id",
+      "type": "string",
+      "example": "TCK-9042"
+    },
+    {
+      "field": "category",
+      "type": "string",
+      "example": "billing"
+    },
+    {
+      "field": "urgency",
+      "type": "string",
+      "example": "urgent"
+    },
+    {
+      "field": "assignee",
+      "type": "string",
+      "example": "billing-team"
+    }
+  ],
+  "failure_plan": {
+    "retries": "Helpdesk API calls retry twice; the AI call retries once, then the ticket is left untriaged rather than misrouted.",
+    "dead_letter": "Failed triages are logged to the triage sheet with status=failed so nothing disappears.",
+    "human_review": "needs_human=true, angry sentiment, or any refund mention requires a human to approve the draft before sending."
+  },
+  "test_checklist": [
+    {
+      "case": "Billing emergency",
+      "input": "Ticket reporting a duplicate charge",
+      "expected": "Category billing, urgency urgent, Slack alert posted, draft saved as internal note only"
+    },
+    {
+      "case": "Simple how-to",
+      "input": "Ticket asking where a button is",
+      "expected": "Category how_to, urgency low, draft reply saved, no Slack alert"
+    },
+    {
+      "case": "Angry customer",
+      "input": "Ticket with angry wording about downtime",
+      "expected": "Sentiment angry, needs_human true, draft not auto-sent"
+    },
+    {
+      "case": "Empty body",
+      "input": "Ticket with subject only, empty body",
+      "expected": "Classification still returns, confidence low, needs_human true"
+    },
+    {
+      "case": "Internal note event",
+      "input": "Webhook fires for an internal note, not a customer message",
+      "expected": "Trigger filter drops it; no triage run"
+    }
+  ],
+  "cost_notes": "About 7 operations per ticket plus one AI call. Draft replies are the token-heavy part; capping the draft at 120 words keeps cost predictable."
+}

@@ -1,0 +1,126 @@
+{
+  "name": "Appointment Reminders",
+  "description": "Send 24-hour and 2-hour reminders for upcoming appointments, handle confirmations and cancellations, and log no-shows. Rule-based; no AI step needed.",
+  "trigger": {
+    "tool": "n8n",
+    "event": "Schedule Trigger (every 15 minutes)",
+    "filters": [
+      "Appointment starts within the next 25 hours",
+      "Reminder for this window not yet sent"
+    ]
+  },
+  "nodes": [
+    {
+      "step": 1,
+      "tool": "n8n",
+      "module": "Schedule Trigger",
+      "does": "Run the reminder sweep every 15 minutes.",
+      "settings": "Cron */15 * * * *",
+      "ai": false
+    },
+    {
+      "step": 2,
+      "tool": "n8n",
+      "module": "Google Calendar",
+      "does": "List events starting in the next 25 hours with attendee emails.",
+      "settings": "Get many events; timeMin=now, timeMax=now+25h",
+      "ai": false
+    },
+    {
+      "step": 3,
+      "tool": "n8n",
+      "module": "Code",
+      "does": "Decide which reminder is due (24h or 2h) and skip already-sent ones via a sent-log lookup.",
+      "settings": "JavaScript; output due_reminders with window label",
+      "ai": false
+    },
+    {
+      "step": 4,
+      "tool": "n8n",
+      "module": "IF",
+      "does": "Only continue when at least one reminder is due.",
+      "settings": "Condition: due_reminders length > 0",
+      "ai": false
+    },
+    {
+      "step": 5,
+      "tool": "n8n",
+      "module": "Gmail",
+      "does": "Send the reminder email with time, location/link, and confirm/cancel links.",
+      "settings": "Send email per attendee; template with event fields",
+      "ai": false
+    },
+    {
+      "step": 6,
+      "tool": "n8n",
+      "module": "Google Sheets",
+      "does": "Record each sent reminder to prevent duplicates.",
+      "settings": "Append row: event_id, window, sent_at, attendee",
+      "ai": false
+    },
+    {
+      "step": 7,
+      "tool": "n8n",
+      "module": "Webhook",
+      "does": "Receive confirm/cancel clicks from the reminder links (separate entry point in the same workflow).",
+      "settings": "GET /appointment-response with event_id + action; update calendar event status",
+      "ai": false
+    }
+  ],
+  "ai_step": null,
+  "data_contract": [
+    {
+      "field": "event_id",
+      "type": "string",
+      "example": "evt_9f31"
+    },
+    {
+      "field": "window",
+      "type": "string",
+      "example": "24h"
+    },
+    {
+      "field": "attendee_email",
+      "type": "string",
+      "example": "ana@shop.example"
+    },
+    {
+      "field": "starts_at",
+      "type": "string",
+      "example": "2026-12-09T14:00:00+08:00"
+    }
+  ],
+  "failure_plan": {
+    "retries": "Email sends retry twice; the sent-log is written only after a successful send.",
+    "dead_letter": "Events without attendee emails are logged to a 'reminder_issues' tab for manual follow-up.",
+    "human_review": "Cancellations notify the organizer in Slack so the slot can be re-offered by a human."
+  },
+  "test_checklist": [
+    {
+      "case": "24h reminder due",
+      "input": "Appointment tomorrow at this time, no reminder sent",
+      "expected": "24h reminder emailed once; sent-log row written"
+    },
+    {
+      "case": "2h reminder due",
+      "input": "Appointment in 2 hours, 24h reminder already sent",
+      "expected": "2h reminder emailed; no duplicate 24h email"
+    },
+    {
+      "case": "Already reminded",
+      "input": "Sweep runs again 15 minutes later",
+      "expected": "No new email; sent-log prevents duplicates"
+    },
+    {
+      "case": "Cancellation click",
+      "input": "Attendee clicks the cancel link",
+      "expected": "Calendar event marked cancelled; organizer notified in Slack"
+    },
+    {
+      "case": "No attendee email",
+      "input": "Calendar event without attendees",
+      "expected": "Skipped and logged to reminder_issues"
+    }
+  ],
+  "cost_notes": "About 7 operations per sweep (96 sweeps/day) plus one email per reminder. n8n self-hosted makes this effectively free; on Make, reduce sweep frequency to hourly to save operations."
+}

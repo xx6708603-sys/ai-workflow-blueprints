@@ -1,0 +1,233 @@
+{
+  "name": "Meeting Notes to Tasks",
+  "description": "Turn meeting transcripts into owned, dated action items in the task manager, with a summary posted to the team channel.",
+  "trigger": {
+    "tool": "n8n",
+    "event": "Google Drive Trigger (new file in Meetings/Transcripts)",
+    "filters": [
+      "File extension is .txt or .vtt",
+      "File name does not contain 'processed'"
+    ]
+  },
+  "nodes": [
+    {
+      "step": 1,
+      "tool": "n8n",
+      "module": "Google Drive Trigger",
+      "does": "Detect a new transcript file.",
+      "settings": "Watch folder Meetings/Transcripts; poll every 10 minutes",
+      "ai": false
+    },
+    {
+      "step": 2,
+      "tool": "n8n",
+      "module": "Google Drive",
+      "does": "Download the transcript text.",
+      "settings": "Download file; binary to text conversion",
+      "ai": false
+    },
+    {
+      "step": 3,
+      "tool": "n8n",
+      "module": "Code",
+      "does": "Strip timestamps and speaker labels into clean paragraphs; cap input length.",
+      "settings": "JavaScript; keep speaker names, drop timecodes",
+      "ai": false
+    },
+    {
+      "step": 4,
+      "tool": "n8n",
+      "module": "OpenAI",
+      "does": "Extract decisions and action items with owners and due dates (AI step, see ai_step).",
+      "settings": "Chat model, temperature 0; JSON response format",
+      "ai": true
+    },
+    {
+      "step": 5,
+      "tool": "n8n",
+      "module": "Split In Batches",
+      "does": "Iterate over action items one by one.",
+      "settings": "Batch size 1",
+      "ai": false
+    },
+    {
+      "step": 6,
+      "tool": "n8n",
+      "module": "HTTP Request",
+      "does": "Create a task per action item in the task API (e.g. Todoist/Asana REST API).",
+      "settings": "POST task with title, assignee, due date; skip items without an owner",
+      "ai": false
+    },
+    {
+      "step": 7,
+      "tool": "n8n",
+      "module": "Slack",
+      "does": "Post the meeting summary and the created task list to the team channel.",
+      "settings": "Channel #team; message includes decisions and task links",
+      "ai": false
+    },
+    {
+      "step": 8,
+      "tool": "n8n",
+      "module": "Google Drive",
+      "does": "Rename the transcript with a 'processed-' prefix so it is not re-run.",
+      "settings": "Update file name",
+      "ai": false
+    }
+  ],
+  "ai_step": {
+    "prompt": "You are a meeting-notes assistant. Extract decisions and action items from one meeting transcript.\n\nInput fields: meeting_title, meeting_date (YYYY-MM-DD), attendees (list of names), transcript (speaker-labeled text).\n\nRules:\n- An action item needs a concrete verb and an owner named in the transcript. If no owner is stated, set owner to null — never guess.\n- Resolve relative dates against meeting_date ('by Friday' becomes that week's Friday). If no date is stated, due_date is null.\n- decisions: only statements the group explicitly agreed on, each under 25 words.\n- summary: 3-5 sentences covering purpose, key discussion, and outcome.\n- Ignore small talk and scheduling chatter.\n\nReturn ONLY a JSON object matching the output schema. No markdown, no extra keys.",
+    "output_schema": {
+      "type": "object",
+      "required": [
+        "summary",
+        "decisions",
+        "action_items"
+      ],
+      "properties": {
+        "summary": {
+          "type": "string",
+          "maxLength": 1200
+        },
+        "decisions": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "action_items": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "task",
+              "owner",
+              "due_date"
+            ],
+            "properties": {
+              "task": {
+                "type": "string"
+              },
+              "owner": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "due_date": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "date"
+              }
+            }
+          }
+        }
+      }
+    },
+    "examples": [
+      {
+        "input": {
+          "meeting_title": "Weekly sync",
+          "meeting_date": "2026-12-08",
+          "attendees": [
+            "Ana",
+            "Ben",
+            "Cleo"
+          ],
+          "transcript": "Ana: Let's ship the beta on Friday. Ben: I'll prepare the release notes by Thursday. Cleo: I'll email the beta users once notes are ready."
+        },
+        "output": {
+          "summary": "The team agreed to ship the beta on Friday. Ben will prepare release notes by Thursday, after which Cleo will email beta users.",
+          "decisions": [
+            "Ship the beta on Friday 2026-12-11"
+          ],
+          "action_items": [
+            {
+              "task": "Prepare the release notes",
+              "owner": "Ben",
+              "due_date": "2026-12-10"
+            },
+            {
+              "task": "Email the beta users once release notes are ready",
+              "owner": "Cleo",
+              "due_date": null
+            }
+          ]
+        }
+      },
+      {
+        "input": {
+          "meeting_title": "Brainstorm",
+          "meeting_date": "2026-12-08",
+          "attendees": [
+            "Ana",
+            "Ben"
+          ],
+          "transcript": "Ana: Maybe we should redo the onboarding someday. Ben: Yeah, could be nice. Let's think about it later."
+        },
+        "output": {
+          "summary": "The team briefly discussed possibly redoing onboarding in the future but made no decision and assigned no work.",
+          "decisions": [],
+          "action_items": []
+        }
+      }
+    ]
+  },
+  "data_contract": [
+    {
+      "field": "meeting_date",
+      "type": "string",
+      "example": "2026-12-08"
+    },
+    {
+      "field": "task",
+      "type": "string",
+      "example": "Prepare the release notes"
+    },
+    {
+      "field": "owner",
+      "type": "string",
+      "example": "Ben"
+    },
+    {
+      "field": "due_date",
+      "type": "string",
+      "example": "2026-12-10"
+    }
+  ],
+  "failure_plan": {
+    "retries": "Task creation retries twice per item; a failed item does not block the rest of the batch.",
+    "dead_letter": "Transcripts that fail extraction are moved to Meetings/Transcripts/failed with the error in the file name.",
+    "human_review": "Action items with owner=null are listed in the Slack summary under 'needs an owner' instead of being silently dropped."
+  },
+  "test_checklist": [
+    {
+      "case": "Normal meeting",
+      "input": "Transcript with 3 owned action items and 1 decision",
+      "expected": "3 tasks created with correct owners/dates; Slack summary posted"
+    },
+    {
+      "case": "No commitments",
+      "input": "Brainstorm transcript with no decisions",
+      "expected": "No tasks created; summary states no decisions were made"
+    },
+    {
+      "case": "Owner missing",
+      "input": "Transcript where a task is mentioned without an owner",
+      "expected": "Task not auto-created; listed under 'needs an owner' in Slack"
+    },
+    {
+      "case": "Already processed file",
+      "input": "File named 'processed-sync.txt' added to the folder",
+      "expected": "Trigger filter ignores it; no duplicate tasks"
+    },
+    {
+      "case": "Very long transcript",
+      "input": "2-hour transcript with 15 action items",
+      "expected": "All items processed in batches; input capped without losing the end of the meeting"
+    }
+  ],
+  "cost_notes": "About 8 operations plus one AI call per meeting; task creation adds one operation per action item. Long transcripts are the main token cost — chunk transcripts over ~30k characters."
+}

@@ -1,0 +1,233 @@
+{
+  "name": "Weekly Report Assembly",
+  "description": "Assemble the Monday report from sales, support, and product metrics, write the narrative with AI, and deliver it to the team.",
+  "trigger": {
+    "tool": "n8n",
+    "event": "Schedule Trigger (Monday 07:30)",
+    "filters": [
+      "Runs once weekly in the workspace timezone",
+      "Covers the previous Monday-Sunday week"
+    ]
+  },
+  "nodes": [
+    {
+      "step": 1,
+      "tool": "n8n",
+      "module": "Schedule Trigger",
+      "does": "Start report assembly Monday 07:30.",
+      "settings": "Cron 30 7 * * 1",
+      "ai": false
+    },
+    {
+      "step": 2,
+      "tool": "n8n",
+      "module": "Google Sheets",
+      "does": "Read last week's KPI rows (sales, support, product sheets).",
+      "settings": "Get rows; filter by week range",
+      "ai": false
+    },
+    {
+      "step": 3,
+      "tool": "n8n",
+      "module": "HTTP Request",
+      "does": "Fetch any API metrics not kept in sheets (e.g. billing totals).",
+      "settings": "GET with API key from credentials",
+      "ai": false
+    },
+    {
+      "step": 4,
+      "tool": "n8n",
+      "module": "Code",
+      "does": "Compute week-over-week deltas and flag metrics that moved more than 10%.",
+      "settings": "JavaScript; output metrics table + flags",
+      "ai": false
+    },
+    {
+      "step": 5,
+      "tool": "n8n",
+      "module": "OpenAI",
+      "does": "Write the report narrative from the metrics table (AI step, see ai_step).",
+      "settings": "Chat model, temperature 0.3; JSON response format",
+      "ai": true
+    },
+    {
+      "step": 6,
+      "tool": "n8n",
+      "module": "Google Docs",
+      "does": "Create the report document from the narrative and metrics table.",
+      "settings": "Create document in the Reports folder",
+      "ai": false
+    },
+    {
+      "step": 7,
+      "tool": "n8n",
+      "module": "Slack",
+      "does": "Post the headline summary and document link to #team.",
+      "settings": "Channel #team",
+      "ai": false
+    },
+    {
+      "step": 8,
+      "tool": "n8n",
+      "module": "Gmail",
+      "does": "Email the report link to stakeholders who are not in Slack.",
+      "settings": "Send email; recipient list from a config sheet",
+      "ai": false
+    }
+  ],
+  "ai_step": {
+    "prompt": "You are a business-report writer. Turn one week of metrics into a concise weekly report narrative.\n\nInput fields: week_label (e.g. '2026-W50'), metrics — a list of {name, this_week, last_week, delta_pct, flagged} objects.\n\nRules:\n- headline: one sentence naming the most important change this week.\n- highlights: 3-5 bullets. Lead with flagged metrics; state numbers exactly as given; never invent causes — say 'cause not in data' when a flagged move has no explanation in the input.\n- watch_next_week: 1-3 bullets naming what to monitor, tied to flagged metrics.\n- Keep the tone factual. No hype words ('amazing', 'skyrocketed'). Percentages keep one decimal.\n\nReturn ONLY a JSON object matching the output schema. No markdown, no extra keys.",
+    "output_schema": {
+      "type": "object",
+      "required": [
+        "headline",
+        "highlights",
+        "watch_next_week"
+      ],
+      "properties": {
+        "headline": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "highlights": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 3,
+          "maxItems": 5
+        },
+        "watch_next_week": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "maxItems": 3
+        }
+      }
+    },
+    "examples": [
+      {
+        "input": {
+          "week_label": "2026-W50",
+          "metrics": [
+            {
+              "name": "orders",
+              "this_week": 412,
+              "last_week": 380,
+              "delta_pct": 8.4,
+              "flagged": false
+            },
+            {
+              "name": "refund_rate_pct",
+              "this_week": 3.9,
+              "last_week": 2.1,
+              "delta_pct": 85.7,
+              "flagged": true
+            },
+            {
+              "name": "support_tickets",
+              "this_week": 96,
+              "last_week": 101,
+              "delta_pct": -5.0,
+              "flagged": false
+            }
+          ]
+        },
+        "output": {
+          "headline": "Orders grew 8.4% in 2026-W50, but the refund rate rose to 3.9% and needs attention.",
+          "highlights": [
+            "Refund rate rose from 2.1% to 3.9% (+85.7%); cause not in data",
+            "Orders increased from 380 to 412 (+8.4%)",
+            "Support tickets eased from 101 to 96 (-5.0%)"
+          ],
+          "watch_next_week": [
+            "Refund rate: confirm whether it stays above 3% for a second week",
+            "Orders: check whether growth holds after the promotion ends"
+          ]
+        }
+      },
+      {
+        "input": {
+          "week_label": "2026-W51",
+          "metrics": [
+            {
+              "name": "orders",
+              "this_week": 400,
+              "last_week": 398,
+              "delta_pct": 0.5,
+              "flagged": false
+            }
+          ]
+        },
+        "output": {
+          "headline": "2026-W51 was a flat week, with orders essentially unchanged at 400 (+0.5%).",
+          "highlights": [
+            "Orders held steady at 400 vs 398 last week (+0.5%)",
+            "No metric moved more than 10% this week",
+            "Only one metric was provided, so coverage is limited"
+          ],
+          "watch_next_week": [
+            "Orders: watch for a break above 420 or below 380"
+          ]
+        }
+      }
+    ]
+  },
+  "data_contract": [
+    {
+      "field": "week_label",
+      "type": "string",
+      "example": "2026-W50"
+    },
+    {
+      "field": "headline",
+      "type": "string",
+      "example": "Orders grew 8.4% in 2026-W50, but the refund rate rose to 3.9%."
+    },
+    {
+      "field": "delta_pct",
+      "type": "number",
+      "example": 85.7
+    },
+    {
+      "field": "report_url",
+      "type": "string",
+      "example": "https://docs.google.com/document/d/example"
+    }
+  ],
+  "failure_plan": {
+    "retries": "Metric fetches retry 3 times; a missing source degrades the report with a 'source unavailable' note instead of blocking it.",
+    "dead_letter": "If document creation fails, the narrative is posted to Slack in full so the report still ships.",
+    "human_review": "A human reviews the narrative before the stakeholder email is sent when any metric is flagged."
+  },
+  "test_checklist": [
+    {
+      "case": "Normal week",
+      "input": "All metric sources available, one flagged metric",
+      "expected": "Report doc created; Slack headline posted; flagged metric leads the highlights"
+    },
+    {
+      "case": "Quiet week",
+      "input": "No metric moved more than 10%",
+      "expected": "Report states a flat week; no invented drama"
+    },
+    {
+      "case": "Missing source",
+      "input": "Billing API returns 500 after retries",
+      "expected": "Report ships with a 'billing unavailable' note; other metrics unaffected"
+    },
+    {
+      "case": "Holiday week",
+      "input": "Week with a public holiday, low orders",
+      "expected": "Report shows the dip factually without inventing a cause"
+    },
+    {
+      "case": "Doc creation failure",
+      "input": "Google Docs API fails",
+      "expected": "Full narrative posted to Slack as fallback; failure logged"
+    }
+  ],
+  "cost_notes": "About 8 operations once a week plus one AI call over a small metrics table — negligible on any plan. The real cost is maintaining the source sheets/APIs."
+}
